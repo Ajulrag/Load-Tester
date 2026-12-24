@@ -1,0 +1,150 @@
+{
+  "info": {
+    "name": "Submission API with Live Aggregation",
+    "description": "Ready-to-demo Postman collection covering health check, Zod validation (400), concurrency-safe idempotency (201 vs 200 X-Duplicate: true), pagination (10/page), and live Apache Flink hourly stats.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:3000",
+      "type": "string"
+    },
+    {
+      "key": "demoKey",
+      "value": "postman-demo-1",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Health Check",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/health",
+          "host": ["{{baseUrl}}"],
+          "path": ["health"]
+        }
+      }
+    },
+    {
+      "name": "2. Create Submission - Invalid (400 Bad Request)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"form_id\": \"\",\n  \"idempotency_key\": \"\",\n  \"email\": \"not-an-email\"\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/submissions",
+          "host": ["{{baseUrl}}"],
+          "path": ["submissions"]
+        }
+      }
+    },
+    {
+      "name": "3. Create Submission - New (201 Created)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"form_id\": \"contact-form\",\n  \"idempotency_key\": \"{{demoKey}}\",\n  \"email\": \"lead@example.com\",\n  \"data\": {\n    \"name\": \"John\",\n    \"message\": \"Live Postman demo\"\n  }\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/submissions",
+          "host": ["{{baseUrl}}"],
+          "path": ["submissions"]
+        }
+      }
+    },
+    {
+      "name": "4. Create Submission - Duplicate Replay (200 OK)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"form_id\": \"contact-form\",\n  \"idempotency_key\": \"{{demoKey}}\",\n  \"email\": \"lead@example.com\",\n  \"data\": {\n    \"name\": \"John\",\n    \"message\": \"Live Postman demo\"\n  }\n}"
+        },
+        "url": {
+          "raw": "{{baseUrl}}/submissions",
+          "host": ["{{baseUrl}}"],
+          "path": ["submissions"]
+        }
+      }
+    },
+    {
+      "name": "5. List Submissions - Page 1 (10 per page)",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/forms/contact-form/submissions?page=1",
+          "host": ["{{baseUrl}}"],
+          "path": ["forms", "contact-form", "submissions"],
+          "query": [
+            {
+              "key": "page",
+              "value": "1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "6. Live Flink Stats - contact-form",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/forms/contact-form/stats",
+          "host": ["{{baseUrl}}"],
+          "path": ["forms", "contact-form", "stats"]
+        }
+      }
+    },
+    {
+      "name": "7. Live Flink Stats - signup-form",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/forms/signup-form/stats",
+          "host": ["{{baseUrl}}"],
+          "path": ["forms", "signup-form", "stats"]
+        }
+      }
+    },
+    {
+      "name": "8. Live Flink Stats - feedback-form",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "{{baseUrl}}/forms/feedback-form/stats",
+          "host": ["{{baseUrl}}"],
+          "path": ["forms", "feedback-form", "stats"]
+        }
+      }
+    }
+  ]
+}
