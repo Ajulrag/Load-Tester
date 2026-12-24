@@ -1,0 +1,213 @@
+services:
+  # --------------------------------------------------------------------------
+  # MySQL 8: System of record + sink table for Flink hourly aggregations
+  # --------------------------------------------------------------------------
+  mysql:
+    image: mysql:8.0
+    container_name: submissions-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: submissions_db
+      MYSQL_USER: appuser
+      MYSQL_PASSWORD: apppassword
+      TZ: UTC
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --max-connections=200
+      - --innodb-flush-log-at-trx-commit=2
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "appuser", "-papppassword"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # --------------------------------------------------------------------------
+  # Redpanda: Kafka-API compatible broker (no ZooKeeper required)
+  #   - internal://redpanda:29092 -> used by Flink inside Docker network
+  #   - external://localhost:9092 -> used by the Node.js API on your host
+  # --------------------------------------------------------------------------
+  redpanda:
+    image: redpandadata/redpanda:v24.2.11
+    container_name: submissions-redpanda
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=512M
+      - --overprovisioned
+      - --kafka-addr=internal://0.0.0.0:29092,external://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://redpanda:29092,external://localhost:9092
+      - --pandaproxy-addr=internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr=internal://redpanda:8082,external://localhost:18082
+      - --rpc-addr=0.0.0.0:33145
+      - --advertise-rpc-addr=redpanda:33145
+      - --mode=dev-container
+    ports:
+      - "9092:9092"
+      - "18082:18082"
+      - "9644:9644"
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  # One-shot helper that explicitly creates the `submissions` topic with 3 partitions
+  # before Flink starts reading.
+  redpanda-init:
+    image: redpandadata/redpanda:v24.2.11
+    container_name: submissions-redpanda-init
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        rpk topic create submissions -p 3 -r 1 --brokers redpanda:29092 || true;
+        rpk topic describe submissions --brokers redpanda:29092
+    restart: "no"
+
+  # --------------------------------------------------------------------------
+  # Apache Flink JobManager (Web UI: http://localhost:8081)
+  # --------------------------------------------------------------------------
+  flink-jobmanager:
+    build:
+      context: ./flink
+      dockerfile: Dockerfile
+    image: submissions-flink:1.19
+    container_name: submissions-flink-jobmanager
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    ports:
+      - "8081:8081"
+    command: jobmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        jobmanager.memory.process.size: 1024m
+        parallelism.default: 1
+        state.backend.type: rocksdb
+        state.backend.incremental: true
+        state.checkpoint-storage: filesystem
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        state.savepoints.dir: file:///opt/flink/savepoints
+        execution.checkpointing.interval: 10s
+        execution.checkpointing.mode: EXACTLY_ONCE
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 10
+        restart-strategy.fixed-delay.delay: 5s
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
+      - flink_savepoints:/opt/flink/savepoints
+      - ./flink/aggregate.sql:/opt/flink/sql/aggregate.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8081/overview >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # --------------------------------------------------------------------------
+  # Apache Flink TaskManager (executes streaming operators + RocksDB state)
+  # --------------------------------------------------------------------------
+  flink-taskmanager:
+    image: submissions-flink:1.19
+    container_name: submissions-flink-taskmanager
+    restart: unless-stopped
+    depends_on:
+      flink-jobmanager:
+        condition: service_healthy
+    command: taskmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.memory.process.size: 1536m
+        taskmanager.numberOfTaskSlots: 2
+        parallelism.default: 1
+        state.backend.type: rocksdb
+        state.backend.incremental: true
+        state.checkpoint-storage: filesystem
+        state.checkpoints.dir: file:///opt/flink/checkpoints
+        state.savepoints.dir: file:///opt/flink/savepoints
+        execution.checkpointing.interval: 10s
+        execution.checkpointing.mode: EXACTLY_ONCE
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 10
+        restart-strategy.fixed-delay.delay: 5s
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
+      - flink_savepoints:/opt/flink/savepoints
+
+  # --------------------------------------------------------------------------
+  # One-shot Flink SQL submitter: submits flink/aggregate.sql to the cluster
+  # --------------------------------------------------------------------------
+  flink-sql-submitter:
+    image: submissions-flink:1.19
+    container_name: submissions-flink-sql-submitter
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redpanda-init:
+        condition: service_completed_successfully
+      flink-jobmanager:
+        condition: service_healthy
+      flink-taskmanager:
+        condition: service_started
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        rest.address: flink-jobmanager
+        rest.port: 8081
+        execution.target: remote
+        execution.attached: false
+    volumes:
+      - ./flink/aggregate.sql:/opt/flink/sql/aggregate.sql:ro
+      - flink_checkpoints:/opt/flink/checkpoints
+      - flink_savepoints:/opt/flink/savepoints
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        echo "Waiting for Flink TaskManager slot...";
+        until curl -sf http://flink-jobmanager:8081/overview | grep -q '"slots-total":[1-9]'; do
+          sleep 2;
+        done;
+        echo "Checking if submissions-hourly-aggregation is already running...";
+        if curl -sf http://flink-jobmanager:8081/jobs/overview | grep -q '"name":"submissions-hourly-aggregation"[^}]*"state":"RUNNING"'; then
+          echo "Job is already RUNNING; skipping duplicate submission.";
+          exit 0;
+        fi;
+        echo "Submitting Flink SQL job...";
+        /opt/flink/bin/sql-client.sh
+        -Djobmanager.rpc.address=flink-jobmanager
+        -Drest.address=flink-jobmanager
+        -Drest.port=8081
+        -Dexecution.target=remote
+        -Dexecution.attached=false
+        -f /opt/flink/sql/aggregate.sql
+    restart: "no"
+
+volumes:
+  mysql_data:
+  redpanda_data:
+  flink_checkpoints:
+  flink_savepoints:
